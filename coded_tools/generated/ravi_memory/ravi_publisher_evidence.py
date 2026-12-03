@@ -32,18 +32,37 @@ def deduplicate_documents(documents: Any) -> list[dict[str, Any]]:
     if not isinstance(documents, list):
         return []
     unique: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    by_key: dict[str, dict[str, Any]] = {}
     for document in documents:
-        normalized = (
-            dict(document) if isinstance(document, dict) else {"content": str(document)}
-        )
+        normalized = dict(document) if isinstance(document, dict) else {"content": str(document)}
         content = document_content(normalized)
         key = str(normalized.get("id") or content)
-        if content and key not in seen:
-            seen.add(key)
+        if not content:
+            continue
+        existing = by_key.get(key)
+        if existing is None:
+            by_key[key] = normalized
             unique.append(normalized)
+            continue
+        for field in ("relevance", "statistical_relevance"):
+            try:
+                incoming = float(normalized.get(field) or 0.0)
+            except (TypeError, ValueError):
+                incoming = 0.0
+            try:
+                current = float(existing.get(field) or 0.0)
+            except (TypeError, ValueError):
+                current = 0.0
+            if incoming > current:
+                existing[field] = incoming
+        current_metadata = existing.get("metadata") if isinstance(existing.get("metadata"), dict) else {}
+        incoming_metadata = normalized.get("metadata") if isinstance(normalized.get("metadata"), dict) else {}
+        merged_metadata = dict(current_metadata)
+        for meta_key, meta_value in incoming_metadata.items():
+            if meta_value not in (None, "") and merged_metadata.get(meta_key) in (None, ""):
+                merged_metadata[meta_key] = meta_value
+        existing["metadata"] = merged_metadata
     return unique
-
 
 def normalize_numeric_token(token: str) -> str:
     return re.sub(r"\s+", " ", token.strip().lower())

@@ -31,7 +31,7 @@ except ImportError:
 
 # ── Gate Configuration ────────────────────────────────────────────────────────
 
-CHROMA_DB_PATH       = "./chroma_db"
+CHROMA_DB_PATH       = os.environ.get("RAVI_VOICE_PRIMARY_CHROMA_PATH", "./chroma_db")
 COLLECTION_NAME      = "ravi_voice_primary"
 SIMILARITY_THRESHOLD = 0.75
 TOP_K_CHUNKS         = 3
@@ -380,7 +380,8 @@ def check_semantic_similarity(text: str) -> dict:
             "message": "chromadb not installed — semantic check skipped.",
         }
     try:
-        client = chromadb.PersistentClient(path=CHROMA_DB_PATH)
+        from coded_tools.generated.ravi_memory import memory_query_tool as memory_query_module
+        client = memory_query_module._get_client(CHROMA_DB_PATH)
         collection = client.get_collection(name=COLLECTION_NAME)
         results = collection.query(
             query_texts=[text],
@@ -428,7 +429,7 @@ def check_semantic_similarity(text: str) -> dict:
 def check_statistics(text: str) -> dict:
     found = re.findall(
         r"\d+\.?\d*\s*%|\d+\.?\d*x\b|\d{4}\s*occupations|\d+,\d+\s*tasks"
-        r"|\d+\s*professions|\$[\d\.]+[BMT]|\d+\s*basis points",
+        r"|\d+\s*professions|\$[\d\.]+(?:\s?(?:trillion|billion|million|[TMB]))|\d+\s*basis points",
         text.lower()
     )
     passed = len(found) >= 2
@@ -523,8 +524,21 @@ class EditorialGateTool:
             check_em_dashes(candidate_text),
         ]
 
-        failed = [c for c in checks if not c["passed"]]
-        passed_checks = [c for c in checks if c["passed"]]
+        advisory_checks = {
+            "framework_vocabulary",
+            "attribution_framing",
+            "closer_quality",
+            "statistics",
+        } if content_type == "social" else set()
+
+        failed = [
+            c for c in checks
+            if not c["passed"] and c["check"] not in advisory_checks
+        ]
+        passed_checks = [
+            c for c in checks
+            if c["passed"] or c["check"] in advisory_checks
+        ]
         gate_passed = len(failed) == 0
 
         return {

@@ -41,6 +41,52 @@ from coded_tools.generated.ravi_memory.ravi_publisher_support import unwrap_args
 
 logger = logging.getLogger(__name__)
 
+
+def _document_origin_date(document: dict[str, Any]) -> str:
+    metadata = document.get("metadata") if isinstance(document.get("metadata"), dict) else {}
+    for key in ("event_date", "date"):
+        value = metadata.get(key)
+        if value:
+            value = str(value).strip()
+            if len(value) >= 10 and value[4] == "-" and value[7] == "-":
+                return value[:10]
+    return ""
+
+def _rerank_evidence_documents(documents: list[dict[str, Any]], top_k: int) -> list[dict[str, Any]]:
+    from datetime import date, datetime, timezone
+
+    today = datetime.now(timezone.utc).date()
+
+    def recency_multiplier(document: dict[str, Any]) -> float:
+        origin = _document_origin_date(document)
+        if not origin:
+            return 1.0
+        try:
+            age_days = max(0, (today - date.fromisoformat(origin)).days)
+        except ValueError:
+            return 1.0
+        if age_days <= 30:
+            return 1.12
+        if age_days <= 90:
+            return 1.08
+        if age_days <= 180:
+            return 1.04
+        if age_days <= 365:
+            return 1.00
+        return 0.96
+
+    def sort_key(document: dict[str, Any]) -> tuple[float, str]:
+        try:
+            relevance = float(document.get("relevance") or 0.0)
+        except (TypeError, ValueError):
+            relevance = 0.0
+        statistical_relevance = float(document.get("statistical_relevance") or 0.0)
+        statistic_bonus = min(statistical_relevance, 12.0) * 0.025
+        return relevance * recency_multiplier(document) + statistic_bonus, _document_origin_date(document)
+
+    return sorted(documents, key=sort_key, reverse=True)[:top_k]
+
+
 load_dotenv(dotenv_path=REPO_ROOT / ".env", override=False)
 
 
@@ -139,7 +185,7 @@ class RaviGatedPublisher(CodedTool):
             query=request,
             collection=TOPIC_EVIDENCE_COLLECTION,
             path=topic_evidence_path,
-            top_k=evidence_top_k,
+            top_k=min(max(evidence_top_k * 3, 12), 36),
         )
         evidence_packet = build_evidence_packet(
             request=request,
@@ -323,7 +369,108 @@ class RaviGatedPublisher(CodedTool):
                 or result.get("error")
                 or result.get("status")
             )
-        return deduplicate_documents(documents), warning
+        unique_documents = deduplicate_documents(documents)
+        if collection == TOPIC_EVIDENCE_COLLECTION:
+            recent_documents = await self._query_recent_evidence(
+                query, path, max(top_k * 4, 24)
+            )
+            statistical_documents = await self._query_statistical_evidence(
+                query, path, max(top_k * 4, 24)
+            )
+            unique_documents = deduplicate_documents(
+                unique_documents + recent_documents + statistical_documents
+            )
+            return _rerank_evidence_documents(unique_documents, top_k), warning
+        return unique_documents[:top_k], warning
+
+    async def _query_statistical_evidence(
+        self,
+        query: str,
+        path: str,
+        top_k: int,
+    ) -> list[dict[str, Any]]:
+        try:
+            from coded_tools.generated.ravi_memory import memory_query_tool as memory_query_module
+        except ImportError:
+            return []
+        client = memory_query_module._get_client(path)
+        collection = client.get_collection(name=TOPIC_EVIDENCE_COLLECTION)
+        result = collection.query(
+            query_texts=[f"{query} statistics percentages revenue growth investment engagements AI assisted"],
+            n_results=min(collection.count(), max(top_k * 4, 24)),
+            include=["documents", "metadatas", "distances"],
+        )
+        return [
+            {
+                "id": record_id,
+                "content": document,
+                "metadata": metadata,
+                "relevance": round(1 - distance, 4),
+                "statistical_relevance": sum(
+                    1
+                    for term in (
+                        "percent", "percentage", "million", "billion", "trillion",
+                        "engagements", "assisted", "revenue", "growth", "margin",
+                        "basis points", "estimate", "estimated", "increase", "increased",
+                    )
+                    if term in str(document).lower()
+                ),
+            }
+            for record_id, document, metadata, distance in zip(
+                result["ids"][0],
+                result["documents"][0],
+                result["metadatas"][0],
+                result["distances"][0],
+            )
+        ]
+
+    async def _query_recent_evidence(
+        self,
+        query: str,
+        path: str,
+        top_k: int,
+    ) -> list[dict[str, Any]]:
+        from datetime import date
+        try:
+            from coded_tools.generated.ravi_memory import memory_query_tool as memory_query_module
+        except ImportError:
+            return []
+
+        cutoff = "2026-07-01"
+        client = memory_query_module._get_client(path)
+        collection = client.get_collection(name=TOPIC_EVIDENCE_COLLECTION)
+        metadata_rows = collection.get(include=["metadatas"])
+        recent_sources = sorted({
+            str(metadata.get("source"))
+            for metadata in metadata_rows.get("metadatas", [])
+            if isinstance(metadata, dict)
+            and str(metadata.get("event_date", "")) >= cutoff
+            and metadata.get("source")
+        })
+        if not recent_sources:
+            return []
+        result = collection.query(
+            query_texts=[query],
+            where={"source": {"$in": recent_sources}},
+            n_results=min(collection.count(), max(top_k * 16, 95)),
+            include=["documents", "metadatas", "distances"],
+        )
+        return [
+            {
+                "id": record_id,
+                "content": document,
+                "metadata": metadata,
+                "relevance": round(1 - distance, 4),
+            }
+            for record_id, document, metadata, distance in zip(
+                result["ids"][0],
+                result["documents"][0],
+                result["metadatas"][0],
+                result["distances"][0],
+            )
+            if isinstance(metadata, dict)
+            and str(metadata.get("event_date", "")) >= cutoff
+        ]
 
     async def _generate(
         self,
@@ -430,6 +577,8 @@ class RaviGatedPublisher(CodedTool):
             else "None"
         )
         directive_block = directive or "No separate editorial directive was loaded."
+        gate_contract = {"social": "The code-owned gate requires at least 2 supported framework-vocabulary terms, at least 1 attribution-framing phrase, at least 2 exact numeric tokens from the dynamic allowed-numeric-token list, and a social closing signal in the final 150 characters.", "blog": "The code-owned gate requires at least 2 supported framework-vocabulary terms, at least 1 attribution-framing phrase, and at least 2 exact numeric tokens when supported by the evidence.", "default": "Satisfy every applicable code-owned editorial-gate requirement without inventing facts."}.get(content_type, "Satisfy every applicable code-owned editorial-gate requirement without inventing facts.")
+
 
         return f"""You draft public-facing content in Ravi Kumar S's authenticated public voice.
 
@@ -460,6 +609,9 @@ VOICE AND FORMAT
 - Preserve Ravi's established concepts only when they are supported by the supplied material.
 - Avoid markdown headers, generic corporate filler, repetitive rhetorical formulas, and meta-commentary.
 - Avoid em dashes; use commas, colons, semicolons, or periods instead.
+
+CODE-OWNED GATE CONTRACT
+- {gate_contract}
 
 EDITORIAL DIRECTIVE
 <editorial_directive>
