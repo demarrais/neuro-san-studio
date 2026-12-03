@@ -89,6 +89,11 @@ def unwrap_args(args: Any) -> dict[str, Any]:
     inner_args = args.get("args")
     if isinstance(inner_args, dict):
         return dict(inner_args)
+
+    kwargs = args.get("kwargs")
+    if isinstance(kwargs, dict):
+        return dict(kwargs)
+
     return dict(args)
 
 

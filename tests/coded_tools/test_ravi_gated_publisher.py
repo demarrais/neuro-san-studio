@@ -422,3 +422,29 @@ def test_wrapped_neurosan_args_are_unwrapped():
     assert result["status"] == "PASS"
     assert result["evidence_packet"]["request"] == "Draft a short post."
     assert gate.calls[0]["content_type"] == "social"
+
+
+def test_top_level_kwargs_neurosan_args_are_unwrapped():
+    memory = FakeMemory([_voice_document()], [_evidence_document("Approved: 42%.")])
+    gate = FakeGate()
+    client, _ = _azure_client("Approved: 42%.")
+    publisher = RaviGatedPublisher(
+        memory_tool=memory,
+        gate_tool=gate,
+        azure_client=client,
+    )
+
+    result = _run(
+        publisher,
+        {
+            "args": [],
+            "kwargs": {
+                "request": "Draft a short post.",
+                "content_type": "social",
+            },
+        },
+    )
+
+    assert result["status"] == "PASS"
+    assert result["evidence_packet"]["request"] == "Draft a short post."
+    assert gate.calls[0]["content_type"] == "social"
